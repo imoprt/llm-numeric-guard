@@ -1,132 +1,129 @@
 # LLM Numeric Guard
 
-通用 LLM 数字护栏内核 — 与业务数据结构无关的最小可复用件。
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Dependencies](https://img.shields.io/badge/core%20%26%20demo-zero%20dependencies-2EA44F)
+![Status](https://img.shields.io/badge/status-reference%20implementation-orange)
 
-**解决问题**：LLM 在结构化数据分析中引入数字偏差（幻觉）——
-数据库里 OEE 是 78.3%，LLM 写成 68.3%；换型次数实际 4 次，LLM 写成 14 次。
+**面向结构化数据分析的 LLM 数字可靠性内核：发现模型引用生产数据时的数字偏差，回喂定向修复，并返回可解释的验证状态。**
 
-**设计原则**：内核不认识任何业务字段，只提供通用的数字比对 + 修复回路。
-各业务域自带四个回调：`parse` / `verify` / `compute_confidence` / `build_repair`。
+它不负责让模型“更聪明”，也不替代确定性计算。它解决的是一个更窄、但在运营分析中很容易出错的问题：**事实已经由数据库或规则算对，模型在转述、汇总和归因时却把数字写错。**
 
-## 文件结构
+例如：
 
-| 文件路径 | 说明 |
+- 设备 OEE 实际为 **78.3%**，模型写成 **68.3%**；
+- 换型实际 **4 次**，模型写成 **14 次**；
+- 实际转产 **600 枚**，模型写成 **60 枚**。
+
+RAG / Grounding 解决“模型能否拿到正确上下文”，这个项目关注其后的一步：**模型输出的结论能否被逐项核对，并在出错时被可控地修正。**
+
+## 工作方式
+
+```mermaid
+flowchart LR
+    A[首轮 LLM 输出] --> B[parse]
+    B --> C[可选 pre_verify]
+    C --> D[verify 对照业务真值]
+    D -->|无偏差| E[compute_confidence / 状态标记]
+    D -->|有偏差| F[build_repair 定向修复消息]
+    F --> G[llm_call 重新生成]
+    G --> B
+    E --> H[带验证信息的最终结果]
+```
+
+核心入口是 `finalize_with_repair()`。业务域提供回调，内核不依赖任何具体表结构或业务字段：
+
+| 回调 | 作用 |
 |---|---|
-| `llm_numeric_guard.py` | 核心内核（域无关） |
-| `examples/oee_wip_adapter.py` | 制造业 OEE 域适配层（参照实现） |
-| `examples/minimal_demo.py` | 最小可运行 Demo（mock LLM） |
+| `parse(full_text)` | 从 LLM 文本提取结构化结论与数字声明 |
+| `verify(parsed)` | 用业务真值核对声明，返回偏差列表 |
+| `compute_confidence(parsed)` | 计算置信度并上报可选的验证统计 |
+| `build_repair(discs)` | 将偏差转成回喂给模型的修复消息 |
+| `llm_call(messages)` | 重新调用模型，返回文本与错误信息 |
+
+也可以补充可选的 `pre_verify(parsed)`，在正式比对前做确定性归一化或清洗。`off_by()` 与 `build_repair_message()` 是可复用的小工具，但不强制使用。
+
+## 三个设计原则
+
+- **业务无关。** 内核只提供通用数字比对、修复回路与状态字段；哪些数字可信、如何解析、允许多大容差，全部由业务适配层声明。
+- **定向修复，不重新归因。** 修复消息指出具体字段、错误值和正确值，要求模型只改数字、不改归因方向，默认最多回炉 2 轮。
+- **不知道就说不知道。** `verified_ok` 是三态值；未上报覆盖率或统计无效时不会被当成验证通过。
 
 ## 快速开始
 
+核心与最小 Demo 不依赖第三方库，Python 3.10+ 可直接运行：
+
 ```bash
-# 无外部依赖，Python 3.10+ 直接运行最小 Demo
+git clone https://github.com/imoprt/llm-numeric-guard.git
+cd llm-numeric-guard
 python examples/minimal_demo.py
 ```
 
-Demo 演示完整流程：Mock LLM 首次输出故意引入 3 处数字错误，
-修复回路在第 1 轮全部修正 → `verification_status=PASS`。
+Demo 使用 mock LLM 离线演示完整闭环：首轮故意写入 3 处错误，修复回路在第 1 轮全部修正。本次实际运行的关键输出：
 
-## 核心概念
+```text
+【Step 2】发现 3 处偏差：
+  EQP-A 转产量：写了 60.0枚，实际应为 600.0枚
+  EQP-B 换型次数：写了 14.0次，实际应为 4.0次
+  EQP-C 停机时长：写了 0.1h，实际应为 2.1h
 
-`finalize_with_repair` 的修复回路：
-
+【结果汇总】
+  修复轮数          : 1
+  偏差净减少数      : 3
+  剩余偏差数        : 0
+  verification_status: PASS
+  verified_ok       : True
+  覆盖率            : 100%  (6/6 个数字已比对)
+  LLM 总调用数      : 2（首次 1 次 + 修复 1 次）
 ```
-parse → [pre_verify] → verify → 有偏差则回喂 repair → 重发 → 再 verify（≤2 轮）
-```
 
-`confidence.verification_status` 取值（5 态）：
+这是对流程的**最小演示，不是模型准确率基准或完整测试套件**。
+
+## 返回什么
+
+`finalize_with_repair()` 返回：
+
+| 字段 | 含义 |
+|---|---|
+| `parsed` / `full_text` | 最终结构化结果与原始文本 |
+| `confidence` | 置信度、修复轮次、修正统计与验证状态 |
+| `repair_rounds` | 实际经历了几轮修复 |
+| `corrected` | 偏差净减少量（不是“实际改写次数”） |
+| `remaining` | 修复后仍有几处偏差 |
+| `large_corrections` | 已修正且变化幅度超过 50% 的数字，供下游复核对归因强度的影响 |
+
+`confidence.verification_status` 有五种取值：
 
 | 状态 | 含义 |
 |---|---|
-| `PASS` | 已覆盖范围内无偏差 |
-| `FAIL` | 校验成功执行，仍存在偏差 |
-| `NOT_VERIFIED` | 文本中无可匹配数字（compared==0） |
-| `UNMEASURED` | 域未上报 `_verify_stats` 或格式不合法 |
-| `ERROR` | parse/verify 回调抛异常，结果不可信 |
+| `PASS` | 验证统计有效、至少比较过一个数字，已比较范围内无偏差 |
+| `FAIL` | 校验成功执行，修复后仍存在偏差 |
+| `NOT_VERIFIED` | 验证统计有效，但没有数字进入可比对范围 |
+| `UNMEASURED` | 业务域未上报有效统计，无法判断覆盖率 |
+| `ERROR` | `parse` / `verify` 回调抛异常，结果不可信 |
 
-`verified_ok`（严格门控）：只有 `PASS` 才为 `True`；`FAIL`/`NOT_VERIFIED` 为 `False`；
-`UNMEASURED`/`ERROR` 为 `None`（"不知道"）。
+- `verified_ok`：只有 `PASS` 为 `True`；`FAIL` / `NOT_VERIFIED` 为 `False`；`UNMEASURED` / `ERROR` 为 `None`。
+- `numeric_ok`：未发现已知偏差；用于宽松展示，不等同于已验证。
 
-## 版本说明
+## 仓库结构
 
-| 版本 | commit | 说明 |
-|---|---|---|
-| V0.3.51 | faa6b01 | 片数容差 rel 0.30→0.05，时长类显式 rel=0.15 |
-| V0.3.52 | df9160e | count_text_numbers+raw_number_count可观测性; large_corrections大幅修正追踪 |
-| V0.3.53 | fc77383 | wip_analysis_prompt verify_numbers+compute_confidence接入_verify_stats |
-| V0.3.54 | 60583cb | enforce_no_transfer_without_evidence+enforce_changeover_low_count_demotion红线闭环 |
-| V0.3.55 | b02d1df | _off_all委托guard.off_by消除本地副本NaN/Inf防护漏洞 |
-| V0.3.56 | 2d37867 | apply_numeric_overrides确定性字符串覆写兜底残留偏差 |
-| V0.3.57 | 4b26b00 | finalize_with_repair新增pre_verify可选钩子 |
-| V0.3.58 | 87a781a | 新增ai_numeric_guard_template.py新域接入参照模板 |
-| V0.3.59 | 2f47a97 | Opus验收修复: enforce_no_transfer补PHO返工豁免+template补[F]+高级模式说明 |
-| V0.3.60 | 9149c3f | UNMEASURED第5态+偏差计数initial/final/net_reduction语义修复+verified_ok=None |
-| V0.3.61 | b6eadd1 | rds_fdc/rp_trend/workspace_digest补_verify_stats消灭3个域幽灵PASS |
-
-## 已知局限
-
-> 以下条目不是 bug，是设计边界或待解决的已知问题。下游不应假设框架覆盖了未列出的场景。
-
-### P0-1：版本说明与容差实现不一致（发布前必须修正）
-
-版本表（V0.3.51）声称片数 `rel=0.05`、时长 `rel=0.15`，**当前 OEE 适配器实际行为**：
-
-| 指标 | abs_min | rel 实际值 | 版本表描述 |
-|---|---|---|---|
-| gap（超标量） | 5 | 0.05（显式传入） | ✓ 一致 |
-| move（本工序产量） | 100 | **0.30（默认值）** | ✗ 不一致 |
-| transfer（转产量） | 100 | **0.30（默认值）** | ✗ 不一致 |
-| 时长类（down/pm/idle/setup） | 1.0 | **0.30（默认值）** | ✗ 不一致（表中称 0.15） |
-| changeover_count | 0.5 | 0.0（显式） | ✓ 精确比对 |
-
-**`abs_min` 严格大于（`>`）带来的边界盲区**：
-- 真实值 600，模型写 500：diff=100，abs_min=100，`100 > 100` 为 **False** → 通过（Prompt 要求逐字引用，护栏却放行）
-- 真实值 2.1h，模型写 3.0h：diff=0.9h，abs_min=1.0 → 通过
-
-这与 Prompt 红线"数字必须逐字取自输入"直接冲突。建议为每类指标明确声明 `match_mode: exact | tolerance | rounded`，不依赖过宽默认值。
-
-### P0-2：PASS 和 verified_ok=True 是部分验证，不是全量验证
-
-进入 PASS 的条件（当前实现）：
-
-1. `_verify_stats` 有效且 `detected > 0`
-2. `compared > 0`（至少一个数字进入比对）
-3. `len(discs) == 0`（已比较范围内无偏差）
-
-**不要求**：`compared == detected`；全文所有数字均被识别；不存在未支持单位类型。
-
-典型反例：
-```
-detected=10, compared=2, 两个数字正确 → PASS
-文本里的 78%（无百分比扫描器）→ 不进入比对，不影响 PASS
-注：_RAW_NUM_RE 排除 % 后缀数字，78% 可能连 raw_number_count 都无法统计到
+```text
+llm-numeric-guard/
+├── llm_numeric_guard.py          # 域无关内核
+├── examples/
+│   ├── minimal_demo.py           # 无外部依赖的 mock LLM 闭环演示
+│   └── oee_wip_adapter.py        # OEE / 在制品异常归因的域适配示例
+└── README.md
 ```
 
-**"严格门控" 的实际含义**：
-> 至少比较过一个数字，且已比较范围内未发现错误。
+`examples/oee_wip_adapter.py` 展示了真实域适配的形态：业务侧先用确定性规则算出产量、停机时长、换型次数等事实，再由 LLM 生成中文归因；适配层负责抽取数字、按指标容差核对并构造修复消息。
 
-这是**域正则覆盖范围内的部分严格**，不是全量验证。`verified_ok=True` 不宜作为生产强门控的唯一依据。
+## 已知边界（生产使用前请阅读）
 
-建议增加 `PARTIAL_PASS`（`compared < detected`）等中间态，避免把 `verified_ok=True` 过度解读为全量校验。
+- **这是参考实现，不是即插即用的生产组件。** 公开代码由脱敏设计文档整理与复原而来，最小 Demo 已验证；它不等同于生产源码，也不代表已完成完整单元测试、回归测试或线上评估。
+- **`PASS` 是覆盖范围内的通过，不是全量正确性证明。** 未纳入域解析器的数字、无参照值的数字以及未支持的单位可能不参与比对；`verified_ok=True` 不宜作为生产强门控的唯一依据。
+- **容差必须由业务显式定义。** `off_by()` 仅在误差同时超过绝对阈值和相对阈值时判偏；宽松默认值可能放过应逐字引用的数字。仓库中的适配器是示例，其注释/版本说明与部分默认参数并不完全一致，接入前应按指标配置并验证容差。
+- **数字正确不等于归因正确。** 本内核不判断归因方向、业务因果或结论是否合理；这些仍由业务规则、评测与人工复核负责。
 
-> `minimal_demo.py` 是演示，不等于测试。
+## 作者
 
----
-
-*作者：王珏 · 生产落地项目：制造业智能分析平台 · 2026*
-
-## 关于本仓库的复原说明
-
-本项目由一份 `.docx`（脱敏版）整理而来。原文档在 Markdown → Word 转换时，
-代码中部分 `<`/`>` 序列被当作 HTML 标签剥除，导致 4 处代码片段丢失。
-已按上下文注释语义复原，并在对应位置标注 `# [重构]`：
-
-| 位置 | 复原内容 |
-|---|---|
-| `llm_numeric_guard.py` | `_RAW_NUM_RE` 正则 + `count_text_numbers` |
-| `llm_numeric_guard.py` | `finalize_with_repair` 修复回路主体 + `large_corrections` |
-| `examples/oee_wip_adapter.py` | `parse_output` 尾部（confidence 采信） |
-| `examples/oee_wip_adapter.py` | `_nearest_device_before` 函数体 |
-
-复原已通过 `python examples/minimal_demo.py` 端到端运行验证。
-如持有未被 Word 转换损坏的原始源码，建议以原始源码为准覆盖上述标记处。
+王珏 · [@imoprt](https://github.com/imoprt)
