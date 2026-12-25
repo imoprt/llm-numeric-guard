@@ -1,5 +1,5 @@
 """
-examples/oee_wip_adapter.py
+examples/domain_adapter.py
 ============================
 制造业 OEE 生产归因分析 — 域适配层（参照实现）
 
@@ -46,7 +46,9 @@ import math
 import re
 from typing import Callable, Optional
 
-from llm_numeric_guard import build_repair_message, off_by, fmt_num, finalize_with_repair
+from llm_numeric_guard import (
+    build_repair_message, off_by, fmt_num, finalize_with_repair, complete,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,13 +90,13 @@ SYSTEM_PROMPT = """你是工厂制造工程分析专家，负责对「WIP 停滞
 # 实际项目按自己的设备命名规范调整此正则
 _DEVICE_RE = re.compile(r"\b([A-Z]{2,6}-\d{2,4}(?:-[A-Z0-9]+)?)\b")
 
-_PIECE_RE = re.compile(r"(?:近|约|超|逾|达)?\s*(\d{2,6})\s*(?:片|枚|pcs?)", re.I)
+_PIECE_RE = re.compile(r"(?:近|约|超|逾|达)?\s*(\d{2,6})\s*(?:件|枚|pcs?)", re.I)
 _HOUR_RE  = re.compile(r"(\d+(?:\.\d+)?)\s*(?:h|H|小时)")
 _COUNT_RE = re.compile(r"(\d{1,4})\s*次")
 _JSON_BLOCK_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.S)
 
 # 时长关键词 → 事实集键名（按优先级排列，最后匹配的关键词生效）
-_H_KEYWORDS = [
+_H_KEYWO某域 = [
     ("stoppage_h",   ("停机Loss", "停机loss", "停机")),
     ("down_h",       ("Down", "DOWN", "宕机", "故障")),
     ("pm_h",         ("PM", "维护", "保养")),
@@ -125,7 +127,7 @@ _UNIT_OVERRIDE = {
 def _unit_for_kind(kind: str) -> str:
     if kind.endswith("_h"):
         return "h"
-    return _UNIT_OVERRIDE.get(kind, "片")
+    return _UNIT_OVERRIDE.get(kind, "件")
 
 
 def _to_num(v):
@@ -286,7 +288,7 @@ def build_user_message(date_str: str, detail: dict) -> str:
         auth_lines.append(f"  全站转产合计 {_ip(facts['transfer_total'])}枚")
 
     # ① 产量表
-    sec1_lines = ["设备|类型|实际工序|产量合计|逐时产量(时=片,只列非零)"]
+    sec1_lines = ["设备|类型|实际工序|产量合计|逐时产量(时=件,只列非零)"]
     for r in detail.get("section1") or []:
         sec1_lines.append("|".join([
             str(r.get("eqp_id") or "?"),
@@ -381,28 +383,31 @@ def parse_output(text: str) -> dict:
             if isinstance(obj.get("findings"), list):
                 findings = [f for f in obj["findings"] if isinstance(f, dict)]
             c = obj.get("confidence")
-            # [重构] 原代码在此处被 Word 转换剥除，按语义重建：0~1 之间的 confidence 才采信。
             if isinstance(c, (int, float)) and not isinstance(c, bool) and 0 <= c <= 1:
-                self_conf = c
-        except (TypeError, ValueError):
-            pass
+                self_conf = float(c)
+        except Exception as e:
+            logger.warning("parse findings json failed: %s", e)
+
     conclusion = _JSON_BLOCK_RE.sub("", text or "").strip()
     return {"conclusion": conclusion, "findings": findings, "self_confidence": self_conf}
 
+
+# ── 数字校验 ──────────────────────────────────────────────────────────────────
 
 def _nearest_device_before(text: str, pos: int) -> Optional[str]:
     """text 中 pos 之前最近的设备码（用于把数字归属到设备）。"""
     best = None
     for m in _DEVICE_RE.finditer(text):
-        # [重构] 原代码被剥除，按语义重建：取 pos 之前最后匹配到的设备码。
         if m.start() < pos:
-            best = m.group(0)
+            best = m.group()
+        else:
+            break
     return best
 
 
 def _scan_pieces(text: str, facts: dict, default_eqp, discs: list, source: str,
                  stats: dict | None = None) -> None:
-    """扫描"片/枚"数字并与事实集比对。"""
+    """扫描"件/枚"数字并与事实集比对。"""
     for m in _PIECE_RE.finditer(text):
         if stats is not None:
             stats["detected"] += 1
@@ -488,7 +493,7 @@ def _scan_hours(text: str, facts: dict, default_eqp, discs: list, source: str,
 
         # 取离数字最近的关键词
         fkey, best_pos = None, -1
-        for key, kws in _H_KEYWORDS:
+        for key, kws in _H_KEYWO某域:
             for kw in kws:
                 idx = window.rfind(kw)
                 if idx > best_pos:
@@ -672,35 +677,45 @@ def make_repair_message(discs: list) -> str:
 def analyze(
     detail: dict,
     date_str: str,
-    llm_call: Callable[[list], tuple[str, Optional[str]]],
+    *,
+    caller: str = "domain:analysis",
     system_prompt: str = SYSTEM_PROMPT,
+    disable_thinking: bool = False,
+    reasoning_effort: Optional[str] = None,
+    trace_id: Optional[str] = None,
 ) -> dict:
     """
-    完整调用入口：构建 prompt → 首次 LLM → 修复回路 → 返回结果。
+    完整调用入口: 构建 prompt → 首次 LLM → 修复回路 → 返回结果.
 
-    llm_call(messages: list[dict]) → (full_text: str, error: str | None)
-      任意 LLM API 的封装，返回完整文本；error 非 None 表示调用失败。
+    现有内核通过 llm_numeric_guard.complete(...) 聚合流式 LLM 输出并透传
+    caller / reasoning_effort / disable_thinking / trace_id 到统一出口.
 
-    返回：
-      success        bool — 管道执行是否完成（LLM 响应 + parse/verify 运行）。
-                     True 不代表数字正确，仅代表流程跑完，FAIL/NOT_VERIFIED 时仍为 True。
+    返回:
+      success        bool — 管道执行是否完成 (LLM 响应 + parse/verify 运行).
+                     True 不代表数字正确, 仅代表流程跑完, FAIL/NOT_VERIFIED 时仍为 True.
                      数字校验结论请查 confidence['verification_status']
-                       （PASS/FAIL/NOT_VERIFIED/UNMEASURED/ERROR 五态，V0.3.60 新增 UNMEASURED）
-                     和 confidence['verified_ok']（严格门控: 只有 PASS 才为 True）。
+                       (PASS/FAIL/NOT_VERIFIED/UNMEASURED/ERROR 五态)
+                      和 confidence['publish'] (publish/hold/suppress 发布决策).
       conclusion     最终中文结论正文
       findings       list[dict]
       confidence     {score, deductions, repair_rounds, corrected, numeric_ok, verified_ok,
-                      verification_status, numbers_detected, numbers_compared, …}
+                      verification_status, publish, numbers_detected, numbers_compared,
+                      claim_verification_coverage, required_fact_coverage, …}
       repair_rounds  修复轮数
-      corrected      偏差净减少数（= net_reduction = initial_count - final_count，≥0）
-      error          失败原因（success=False 时）
+      corrected      偏差净减少数 (= net_reduction = initial_count - final_count, ≥0)
+      full_text      修复后完整文本
+      large_corrections 被修复且变化幅度 > 50% 的大幅修正列表
+      error          失败原因 (success=False 时)
     """
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user",   "content": build_user_message(date_str, detail)},
     ]
 
-    first_text, err = llm_call(messages)
+    first_text, err = complete(
+        messages, caller=caller, disable_thinking=disable_thinking,
+        reasoning_effort=reasoning_effort, trace_id=trace_id, round_seq=0,
+    )
     if err:
         return {"success": False, "error": err}
 
@@ -711,9 +726,12 @@ def analyze(
         verify=lambda parsed: verify_numbers(detail, parsed),
         compute_confidence=lambda parsed: compute_confidence(detail, parsed),
         build_repair=make_repair_message,
-        llm_call=llm_call,
         # pre_verify=my_sanitize_fn,  # 可选: verify 前的确定性清洗钩子
         log_tag="OEE-ANALYSIS",
+        caller=caller,
+        disable_thinking=disable_thinking,
+        reasoning_effort=reasoning_effort,
+        trace_id=trace_id,
     )
 
     parsed = result["parsed"]
@@ -725,5 +743,5 @@ def analyze(
         "repair_rounds":     result["repair_rounds"],
         "corrected":         result["corrected"],
         "full_text":         result["full_text"],
-        "large_corrections": result.get("large_corrections", []),  # 大幅修正列表（供 severity 重评估）
+        "large_corrections": result.get("large_corrections", []),
     }

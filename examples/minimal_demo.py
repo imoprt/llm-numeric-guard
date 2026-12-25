@@ -24,6 +24,7 @@ import os
 # 把项目根目录加到 sys.path，使 import llm_numeric_guard 可用
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import llm_numeric_guard as guard
 from llm_numeric_guard import finalize_with_repair, build_repair_message, off_by
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -64,7 +65,7 @@ def verify_numbers(parsed: dict, stats: dict | None = None) -> list:
     对 3 个已知指标做精确比对。可选 stats 参数用于统计覆盖率。
 
     实际项目里，这个函数会遍历 LLM 输出里所有匹配到的数字，
-    与从数据库查出的事实集逐一比对（见 oee_wip_adapter.py）。
+    与从数据库查出的事实集逐一比对（见 domain_adapter.py）。
     这里为了 Demo 简洁，只硬写 3 个规则。
 
     stats 参数格式：{"detected": 0, "compared": 0, "matched": 0}
@@ -169,7 +170,7 @@ class MockLLM:
     def __init__(self):
         self.calls = 0
 
-    def __call__(self, messages: list) -> tuple:
+    def __call__(self, messages: list, **kwargs) -> tuple:
         self.calls += 1
         last_content = (messages[-1].get("content") or "") if messages else ""
 
@@ -219,9 +220,11 @@ class MockLLM:
 
 def main():
     llm = MockLLM()
+    # 用 MockLLM 替换内核的流式调用出口：修复回路内部走 guard.complete(...)
+    guard.complete = lambda messages, **kwargs: llm(messages, **kwargs)
 
     # 首次调用 LLM（含 3 处错误）
-    first_text, err = llm(MESSAGES)
+    first_text, err = guard.complete(MESSAGES, caller="demo:first")
     assert not err, f"LLM 调用失败: {err}"
 
     print("=" * 70)
@@ -246,7 +249,7 @@ def main():
         verify=verify_numbers,
         compute_confidence=compute_confidence,
         build_repair=make_repair,
-        llm_call=llm,
+        caller="demo:analysis",
         log_tag="DEMO",
     )
 
